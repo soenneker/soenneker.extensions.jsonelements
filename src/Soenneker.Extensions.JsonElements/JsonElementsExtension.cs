@@ -313,23 +313,28 @@ public static class JsonElementsExtension
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool TryGetBoolean(in JsonElement element, out bool value)
     {
-        if (element.ValueKind == JsonValueKind.True)
+        JsonValueKind kind = element.ValueKind;
+        if (kind is JsonValueKind.True or JsonValueKind.False)
         {
-            value = true;
+            value = kind == JsonValueKind.True;
             return true;
         }
 
-        if (element.ValueKind == JsonValueKind.False)
+        if (kind == JsonValueKind.String)
         {
-            value = false;
-            return true;
-        }
+            if (element.ValueEquals("true"u8) || element.ValueEquals("True"u8))
+            {
+                value = true;
+                return true;
+            }
 
-        if (element.ValueKind == JsonValueKind.String)
-        {
-            string? s = element.GetString();
-            if (s is not null)
-                return bool.TryParse(s, out value);
+            if (element.ValueEquals("false"u8) || element.ValueEquals("False"u8))
+            {
+                value = false;
+                return true;
+            }
+
+            return bool.TryParse(element.GetString(), out value);
         }
 
         value = false;

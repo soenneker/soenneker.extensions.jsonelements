@@ -25,4 +25,16 @@ public sealed class JsonElementExtensionTests : UnitTest
 
         await Assert.That(value).IsTypeOf<decimal>();
     }
+
+    [Test]
+    [Arguments("true", true)]
+    [Arguments("False", false)]
+    [Arguments(" TRUE ", true)]
+    [Arguments("fAlSe", false)]
+    [Arguments("tr\\u0075e", true)]
+    public async System.Threading.Tasks.Task Boolean_strings_preserve_parsing_semantics(string input, bool expected)
+    {
+        using JsonDocument document = JsonDocument.Parse($"\"{input}\"");
+        await Assert.That(document.RootElement.ToBool()).IsEqualTo(expected);
+    }
 }
