@@ -14,6 +14,8 @@ namespace Soenneker.Extensions.JsonElements;
 /// </summary>
 public static class JsonElementsExtension
 {
+    private static readonly object _boxedTrue = true;
+    private static readonly object _boxedFalse = false;
     private const NumberStyles _intStyles = NumberStyles.Integer;
 
     /// <summary>True if element is Null or Undefined.</summary>
@@ -247,8 +249,6 @@ public static class JsonElementsExtension
         {
             case JsonValueKind.Object:
             {
-                // JsonElement doesn't expose property-count cheaply.
-                // Still: avoid LINQ and ToDictionary allocations.
                 var dict = new Dictionary<string, object?>(element.GetPropertyCount(), StringComparer.Ordinal);
 
                 foreach (JsonProperty p in element.EnumerateObject())
@@ -281,10 +281,10 @@ public static class JsonElementsExtension
                 return element.GetRawText();
 
             case JsonValueKind.True:
-                return true;
+                return _boxedTrue;
 
             case JsonValueKind.False:
-                return false;
+                return _boxedFalse;
 
             case JsonValueKind.Null:
             case JsonValueKind.Undefined:

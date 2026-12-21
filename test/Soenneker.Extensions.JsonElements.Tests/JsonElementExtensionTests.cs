@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System;
 using System.Text.Json;
 using Soenneker.Tests.Unit;
@@ -7,6 +8,16 @@ namespace Soenneker.Extensions.JsonElements.Tests;
 
 public sealed class JsonElementExtensionTests : UnitTest
 {
+    [Test]
+    public async System.Threading.Tasks.Task BooleanArrayPreservesValuesAndReusesBoxes()
+    {
+        using var document = JsonDocument.Parse("[true,false,true]");
+        var values = (List<object?>)document.RootElement.JsonElementToObject()!;
+        await Assert.That((bool)values[0]!).IsTrue();
+        await Assert.That((bool)values[1]!).IsFalse();
+        await Assert.That(ReferenceEquals(values[0], values[2])).IsTrue();
+    }
+
     [Test]
     public async System.Threading.Tasks.ValueTask ToStr_preserves_high_precision_number_text(CancellationToken cancellationToken)
     {
