@@ -5,6 +5,8 @@ using System.Collections.Generic;
 using System.Diagnostics.Contracts;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 
 namespace Soenneker.Extensions.JsonElements;
@@ -14,6 +16,7 @@ namespace Soenneker.Extensions.JsonElements;
 /// </summary>
 public static class JsonElementsExtension
 {
+    private const int _textBufferSize = 128;
     private static readonly object _boxedTrue = true;
     private static readonly object _boxedFalse = false;
     private const NumberStyles _intStyles = NumberStyles.Integer;
@@ -62,16 +65,8 @@ public static class JsonElementsExtension
     [Pure, MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Guid ToGuid(this JsonElement element)
     {
-        if (element.ValueKind == JsonValueKind.String && element.TryGetGuid(out Guid guid))
+        if (element.TryToGuid(out Guid guid))
             return guid;
-
-        // Also accept raw string if someone encoded weirdly (still no allocation).
-        if (element.ValueKind == JsonValueKind.String)
-        {
-            string? s = element.GetString();
-            if (s is not null && Guid.TryParse(s, out Guid parsed))
-                return parsed;
-        }
 
         ThrowFormat("Guid", element);
         return Guid.Empty;
@@ -85,14 +80,13 @@ public static class JsonElementsExtension
     [Pure, MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static DateTime ToDateTime(this JsonElement element)
     {
-        if (element.ValueKind == JsonValueKind.String && element.TryGetDateTime(out DateTime dt))
-            return dt;
-
-        // Fallback (still may allocate because GetString() returns a string from the document)
         if (element.ValueKind == JsonValueKind.String)
         {
-            string? s = element.GetString();
-            if (s is not null && DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime parsed))
+            if (element.TryGetDateTime(out DateTime dt))
+                return dt;
+
+            if (DateTime.TryParse(ReadText(element, stackalloc char[_textBufferSize]), CultureInfo.InvariantCulture,
+                    DateTimeStyles.RoundtripKind, out DateTime parsed))
                 return parsed;
         }
 
@@ -108,13 +102,13 @@ public static class JsonElementsExtension
     [Pure, MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static DateTimeOffset ToDateTimeOffset(this JsonElement element)
     {
-        if (element.ValueKind == JsonValueKind.String && element.TryGetDateTimeOffset(out DateTimeOffset dto))
-            return dto;
-
         if (element.ValueKind == JsonValueKind.String)
         {
-            string? s = element.GetString();
-            if (s is not null && DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset parsed))
+            if (element.TryGetDateTimeOffset(out DateTimeOffset dto))
+                return dto;
+
+            if (DateTimeOffset.TryParse(ReadText(element, stackalloc char[_textBufferSize]), CultureInfo.InvariantCulture,
+                    DateTimeStyles.RoundtripKind, out DateTimeOffset parsed))
                 return parsed;
         }
 
@@ -218,15 +212,8 @@ public static class JsonElementsExtension
     [Pure, MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool TryToGuid(this JsonElement element, out Guid value)
     {
-        if (element.ValueKind == JsonValueKind.String && element.TryGetGuid(out value))
-            return true;
-
         if (element.ValueKind == JsonValueKind.String)
-        {
-            string? s = element.GetString();
-            if (s is not null && Guid.TryParse(s, out value))
-                return true;
-        }
+            return element.TryGetGuid(out value) || TryParseGuid(element, out value);
 
         value = Guid.Empty;
         return false;
@@ -296,14 +283,16 @@ public static class JsonElementsExtension
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool TryGetInt32(in JsonElement element, out int value)
     {
-        if (element.ValueKind == JsonValueKind.Number)
+        JsonValueKind kind = element.ValueKind;
+        if (kind == JsonValueKind.Number)
             return element.TryGetInt32(out value);
-
-        if (element.ValueKind == JsonValueKind.String)
+        if (kind == JsonValueKind.String)
         {
-            string? s = element.GetString();
-            if (s is not null)
-                return int.TryParse(s, _intStyles, CultureInfo.InvariantCulture, out value);
+            ReadOnlySpan<byte> raw = JsonMarshal.GetRawUtf8Value(element)[1..^1];
+            if (!raw.Contains((byte)'\\') && Ascii.IsValid(raw))
+                return int.TryParse(raw, _intStyles, CultureInfo.InvariantCulture, out value);
+
+            return TryParseEncodedInteger(element, out value);
         }
 
         value = 0;
@@ -322,23 +311,70 @@ public static class JsonElementsExtension
 
         if (kind == JsonValueKind.String)
         {
-            if (element.ValueEquals("true"u8) || element.ValueEquals("True"u8))
+            ReadOnlySpan<byte> raw = JsonMarshal.GetRawUtf8Value(element)[1..^1];
+            if (Ascii.EqualsIgnoreCase(raw, "true"u8))
             {
                 value = true;
                 return true;
             }
-
-            if (element.ValueEquals("false"u8) || element.ValueEquals("False"u8))
+            if (Ascii.EqualsIgnoreCase(raw, "false"u8))
             {
                 value = false;
                 return true;
             }
 
-            return bool.TryParse(element.GetString(), out value);
+            return TryParseEncodedBoolean(element, out value);
         }
 
         value = false;
         return false;
+    }
+
+    private static bool TryParseGuid(JsonElement element, out Guid value) =>
+        Guid.TryParse(ReadText(element, stackalloc char[_textBufferSize]), out value);
+
+    private static bool TryParseEncodedInteger(JsonElement element, out int value) =>
+        int.TryParse(ReadText(element, stackalloc char[_textBufferSize]), _intStyles, CultureInfo.InvariantCulture, out value);
+
+    private static bool TryParseEncodedBoolean(JsonElement element, out bool value) =>
+        bool.TryParse(ReadText(element, stackalloc char[_textBufferSize]), out value);
+
+    private static ReadOnlySpan<char> ReadText(JsonElement element, Span<char> buffer)
+    {
+        ReadOnlySpan<byte> json = JsonMarshal.GetRawUtf8Value(element);
+        ReadOnlySpan<byte> raw = json[1..^1];
+        if (raw.Length > buffer.Length)
+            return element.GetString();
+
+        if (!raw.Contains((byte)'\\') && Ascii.ToUtf16(raw, buffer, out int count) == System.Buffers.OperationStatus.Done)
+            return buffer[..count];
+
+        // JsonElement already validated the hex escapes. Leave surrogate handling to the reader.
+        int written = 0;
+        while (!raw.IsEmpty)
+        {
+            if (raw[0] != '\\' && raw[0] < 128)
+            {
+                buffer[written++] = (char)raw[0];
+                raw = raw[1..];
+            }
+            else if (raw.Length >= 6 && raw.StartsWith("\\u"u8) &&
+                     ushort.TryParse(raw.Slice(2, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ushort code) &&
+                     !char.IsSurrogate((char)code))
+            {
+                buffer[written++] = (char)code;
+                raw = raw[6..];
+            }
+            else
+                break;
+        }
+
+        if (raw.IsEmpty)
+            return buffer[..written];
+
+        var reader = new Utf8JsonReader(json);
+        reader.Read();
+        return buffer[..reader.CopyString(buffer)];
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

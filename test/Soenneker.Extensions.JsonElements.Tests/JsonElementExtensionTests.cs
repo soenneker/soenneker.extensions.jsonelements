@@ -48,4 +48,37 @@ public sealed class JsonElementExtensionTests : UnitTest
         using JsonDocument document = JsonDocument.Parse($"\"{input}\"");
         await Assert.That(document.RootElement.ToBool()).IsEqualTo(expected);
     }
+
+    [Test]
+    public async System.Threading.Tasks.Task Escaped_integers_preserve_sign_whitespace_and_overflow()
+    {
+        JsonElement signed = JsonElement.Parse("\"\\t\\u002d214748364\\u0038 \"");
+        JsonElement overflow = JsonElement.Parse("\"214748364\\u0038\"");
+        await Assert.That(signed.ToInt()).IsEqualTo(int.MinValue);
+        await Assert.That(overflow.TryToInt(out int result)).IsFalse();
+        await Assert.That(result).IsEqualTo(0);
+    }
+
+    [Test]
+    public async System.Threading.Tasks.Task Nonstandard_formats_use_the_decoded_value()
+    {
+        var expected = new Guid("45a53566-471e-4241-ad89-e70924204982");
+        JsonElement guid = JsonElement.Parse("\"45a53566471e4241ad89e7092420498\\u0032\"");
+        JsonElement date = JsonElement.Parse("\"12\\/31\\/2024\"");
+        JsonElement offset = JsonElement.Parse("\"12/31/2024 10:30 +03:00\"");
+        await Assert.That(guid.ToGuid()).IsEqualTo(expected);
+        await Assert.That(guid.TryToGuid(out Guid parsed)).IsTrue();
+        await Assert.That(parsed).IsEqualTo(expected);
+        await Assert.That(date.ToDateTime()).IsEqualTo(new DateTime(2024, 12, 31));
+        await Assert.That(offset.ToDateTimeOffset().Offset).IsEqualTo(TimeSpan.FromHours(3));
+    }
+
+    [Test]
+    public async System.Threading.Tasks.Task Boolean_strings_support_long_padding_and_surrogate_pairs()
+    {
+        JsonElement padded = JsonElement.Parse("\"" + new string(' ', 300) + "tRuE\"");
+        JsonElement emoji = JsonElement.Parse("\"\\uD83D\\uDE80\"");
+        await Assert.That(padded.ToBool()).IsTrue();
+        await Assert.That(emoji.TryToBool(out _)).IsFalse();
+    }
 }
