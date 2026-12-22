@@ -1,6 +1,7 @@
 using System.Text.Json.Serialization.Metadata;
 using System.Diagnostics.CodeAnalysis;
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics.Contracts;
 using System.Globalization;
@@ -85,8 +86,12 @@ public static class JsonElementsExtension
             if (element.TryGetDateTime(out DateTime dt))
                 return dt;
 
-            if (DateTime.TryParse(ReadText(element, stackalloc char[_textBufferSize]), CultureInfo.InvariantCulture,
-                    DateTimeStyles.RoundtripKind, out DateTime parsed))
+            ReadOnlySpan<byte> json = JsonMarshal.GetRawUtf8Value(element);
+            if (json.Length <= _textBufferSize + 2
+                ? DateTime.TryParse(ReadText(json, stackalloc char[_textBufferSize]), CultureInfo.InvariantCulture,
+                    DateTimeStyles.RoundtripKind, out DateTime parsed)
+                : TryParseLongText(element, json, static (ReadOnlySpan<char> text, out DateTime result) =>
+                    DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out result), out parsed))
                 return parsed;
         }
 
@@ -107,8 +112,12 @@ public static class JsonElementsExtension
             if (element.TryGetDateTimeOffset(out DateTimeOffset dto))
                 return dto;
 
-            if (DateTimeOffset.TryParse(ReadText(element, stackalloc char[_textBufferSize]), CultureInfo.InvariantCulture,
-                    DateTimeStyles.RoundtripKind, out DateTimeOffset parsed))
+            ReadOnlySpan<byte> json = JsonMarshal.GetRawUtf8Value(element);
+            if (json.Length <= _textBufferSize + 2
+                ? DateTimeOffset.TryParse(ReadText(json, stackalloc char[_textBufferSize]), CultureInfo.InvariantCulture,
+                    DateTimeStyles.RoundtripKind, out DateTimeOffset parsed)
+                : TryParseLongText(element, json, static (ReadOnlySpan<char> text, out DateTimeOffset result) =>
+                    DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out result), out parsed))
                 return parsed;
         }
 
@@ -312,12 +321,12 @@ public static class JsonElementsExtension
         if (kind == JsonValueKind.String)
         {
             ReadOnlySpan<byte> raw = JsonMarshal.GetRawUtf8Value(element)[1..^1];
-            if (Ascii.EqualsIgnoreCase(raw, "true"u8))
+            if (raw.Length == 4 && Ascii.EqualsIgnoreCase(raw, "true"u8))
             {
                 value = true;
                 return true;
             }
-            if (Ascii.EqualsIgnoreCase(raw, "false"u8))
+            if (raw.Length == 5 && Ascii.EqualsIgnoreCase(raw, "false"u8))
             {
                 value = false;
                 return true;
@@ -330,22 +339,79 @@ public static class JsonElementsExtension
         return false;
     }
 
-    private static bool TryParseGuid(JsonElement element, out Guid value) =>
-        Guid.TryParse(ReadText(element, stackalloc char[_textBufferSize]), out value);
-
-    private static bool TryParseEncodedInteger(JsonElement element, out int value) =>
-        int.TryParse(ReadText(element, stackalloc char[_textBufferSize]), _intStyles, CultureInfo.InvariantCulture, out value);
-
-    private static bool TryParseEncodedBoolean(JsonElement element, out bool value) =>
-        bool.TryParse(ReadText(element, stackalloc char[_textBufferSize]), out value);
-
-    private static ReadOnlySpan<char> ReadText(JsonElement element, Span<char> buffer)
+    private static bool TryParseGuid(JsonElement element, out Guid value)
     {
         ReadOnlySpan<byte> json = JsonMarshal.GetRawUtf8Value(element);
-        ReadOnlySpan<byte> raw = json[1..^1];
-        if (raw.Length > buffer.Length)
-            return element.GetString();
+        return json.Length <= _textBufferSize + 2
+            ? Guid.TryParse(ReadText(json, stackalloc char[_textBufferSize]), out value)
+            : TryParseLongText(element, json, Guid.TryParse, out value);
+    }
 
+    private static bool TryParseEncodedInteger(JsonElement element, out int value)
+    {
+        ReadOnlySpan<byte> json = JsonMarshal.GetRawUtf8Value(element);
+        return json.Length <= _textBufferSize + 2
+            ? int.TryParse(ReadText(json, stackalloc char[_textBufferSize]), _intStyles, CultureInfo.InvariantCulture, out value)
+            : TryParseLongText(element, json, static (ReadOnlySpan<char> text, out int result) =>
+                int.TryParse(text, _intStyles, CultureInfo.InvariantCulture, out result), out value);
+    }
+
+    private static bool TryParseEncodedBoolean(JsonElement element, out bool value)
+    {
+        ReadOnlySpan<byte> json = JsonMarshal.GetRawUtf8Value(element);
+        if (json.Length <= _textBufferSize + 2)
+            return bool.TryParse(ReadText(json, stackalloc char[_textBufferSize]), out value);
+
+        // Skip long runs of ASCII padding without decoding a temporary string.
+        ReadOnlySpan<byte> raw = json[1..^1];
+        int start = raw.IndexOfAnyExcept((byte)' ');
+        if (start < 0)
+        {
+            value = false;
+            return false;
+        }
+
+        raw = raw[start..(raw.LastIndexOfAnyExcept((byte)' ') + 1)];
+        if (!raw.Contains((byte)'\\') && Ascii.IsValid(raw))
+        {
+            value = Ascii.EqualsIgnoreCase(raw, "true"u8);
+            return value || Ascii.EqualsIgnoreCase(raw, "false"u8);
+        }
+
+        return TryParseLongText(element, json, bool.TryParse, out value);
+    }
+
+    private delegate bool TextParser<T>(ReadOnlySpan<char> text, out T value);
+
+    private static bool TryParseLongText<T>(JsonElement element, ReadOnlySpan<byte> json, TextParser<T> parser, out T value)
+    {
+        int length = json.Length - 2;
+        // Bound pooled storage when parsing untrusted input.
+        if (length > 32 * 1024)
+            return parser(element.GetString(), out value);
+
+        char[] rented = ArrayPool<char>.Shared.Rent(length);
+        try
+        {
+            ReadOnlySpan<byte> raw = json[1..^1];
+            if (!raw.Contains((byte)'\\') && Ascii.ToUtf16(raw, rented, out int count) == OperationStatus.Done)
+                return parser(rented.AsSpan(0, count), out value);
+
+            var reader = new Utf8JsonReader(json);
+            reader.Read();
+            int written = reader.CopyString(rented);
+            return parser(rented.AsSpan(0, written), out value);
+        }
+        finally
+        {
+            rented.AsSpan(0, length).Clear();
+            ArrayPool<char>.Shared.Return(rented);
+        }
+    }
+
+    private static ReadOnlySpan<char> ReadText(ReadOnlySpan<byte> json, Span<char> buffer)
+    {
+        ReadOnlySpan<byte> raw = json[1..^1];
         if (!raw.Contains((byte)'\\') && Ascii.ToUtf16(raw, buffer, out int count) == System.Buffers.OperationStatus.Done)
             return buffer[..count];
 

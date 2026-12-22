@@ -9,6 +9,20 @@ namespace Soenneker.Extensions.JsonElements.Tests;
 public sealed class JsonElementExtensionTests : UnitTest
 {
     [Test]
+    [Arguments(128)]
+    [Arguments(512)]
+    [Arguments(32768)]
+    public async System.Threading.Tasks.Task LongEscapedScalarsPreserveParsing(int padding)
+    {
+        string spaces = new string(' ', padding);
+        using var document = JsonDocument.Parse($"[\"{spaces}\\u0034\\u0032\",\"{spaces}\\u0074rue\",\"{spaces}invalid\"]");
+        JsonElement root = document.RootElement;
+        await Assert.That(root[0].ToInt()).IsEqualTo(42);
+        await Assert.That(root[1].ToBool()).IsTrue();
+        await Assert.That(root[2].TryToGuid(out _)).IsFalse();
+    }
+
+    [Test]
     public async System.Threading.Tasks.Task BooleanArrayPreservesValuesAndReusesBoxes()
     {
         using var document = JsonDocument.Parse("[true,false,true]");
