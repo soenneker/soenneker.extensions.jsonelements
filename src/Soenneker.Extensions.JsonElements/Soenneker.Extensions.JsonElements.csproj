@@ -46,6 +46,6 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Soenneker.Json.OptionsCollection" Version="11.0.1340" />
+        <PackageReference Include="Soenneker.Json.OptionsCollection" Version="11.0.1341" />
     </ItemGroup>
 </Project>
